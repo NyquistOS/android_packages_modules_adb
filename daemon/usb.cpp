@@ -146,6 +146,7 @@ struct UsbFfsConnection : public Connection {
                      std::promise<void> destruction_notifier)
         : worker_started_(false),
           stopped_(false),
+          worker_stopping_(false),
           destruction_notifier_(std::move(destruction_notifier)),
           control_fd_(std::move(control)),
           read_fd_(std::move(read)),
@@ -415,7 +416,7 @@ struct UsbFfsConnection : public Connection {
                 }
             }
 
-            while (!stopped_) {
+            while (!stopped_ && !worker_stopping_) {
                 uint64_t dummy;
                 ssize_t rc = adb_read(worker_event_fd_.get(), &dummy, sizeof(dummy));
                 if (rc == -1) {
@@ -437,6 +438,18 @@ struct UsbFfsConnection : public Connection {
             return;
         }
 
+        // The worker only fails by itself while the endpoints are disabled. They can be enabled again
+        // by now: functionfs drops a FUNCTIONFS_DISABLE that we haven't read yet when it's followed
+        // by a FUNCTIONFS_ENABLE. Tell the worker to exit, instead of waiting for it forever.
+        worker_stopping_ = true;
+        uint64_t notify = 1;
+        ssize_t written = adb_write(worker_event_fd_.get(), &notify, sizeof(notify));
+        if (written < 0) {
+            PLOG(FATAL) << "failed to notify worker eventfd to stop the worker";
+        }
+        CHECK_EQ(static_cast<size_t>(written), sizeof(notify));
+
+        // It might be blocked in io_submit, which takes a signal to get out of.
         pthread_t worker_thread_handle = worker_thread_.native_handle();
         while (true) {
             int rc = pthread_kill(worker_thread_handle, kInterruptionSignal);
@@ -691,6 +704,7 @@ struct UsbFfsConnection : public Connection {
     std::thread worker_thread_;
 
     std::atomic<bool> stopped_;
+    std::atomic<bool> worker_stopping_;
     std::promise<void> destruction_notifier_;
     std::once_flag error_flag_;
 
